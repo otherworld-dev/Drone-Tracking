@@ -1,7 +1,9 @@
 import cv2
 import csv
+import json
 import math
 import argparse
+import numpy as np
 from datetime import datetime
 from pathlib import Path
 from ultralytics import YOLO
@@ -11,6 +13,15 @@ FRAME_WIDTH = 1280
 FRAME_HEIGHT = 720
 LOST_THRESHOLD = 15  # inference frames without detection before returning to SCANNING
 CONFIDENCE_THRESHOLD = 0.5
+
+# Camera selector
+CONFIG_FILE = Path(__file__).parent / "camera_config.json"
+PREVIEW_WIDTH = 640
+PREVIEW_HEIGHT = 480
+KEY_ENTER = 13
+KEY_ESC = 27
+KEY_LEFT = 2424832
+KEY_RIGHT = 2555904
 
 # States
 SCANNING = "SCANNING"
@@ -30,8 +41,130 @@ def enumerate_cameras(max_index=10):
     return available
 
 
+def load_camera_config():
+    """Read saved camera index from config file. Returns int or None."""
+    try:
+        data = json.loads(CONFIG_FILE.read_text())
+        return data["camera_index"]
+    except (FileNotFoundError, KeyError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def save_camera_config(camera_index):
+    """Persist camera index to config file."""
+    try:
+        CONFIG_FILE.write_text(json.dumps({"camera_index": camera_index}, indent=2))
+    except OSError as e:
+        print(f"WARNING: Could not save camera config: {e}")
+
+
+def _draw_preview_overlay(frame, text_lines):
+    """Draw semi-transparent overlay bar with text lines at the bottom of a frame."""
+    h, w = frame.shape[:2]
+    bar_height = 40 * len(text_lines) + 10
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (0, h - bar_height), (w, h), (0, 0, 0), -1)
+    cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, frame)
+    for i, line in enumerate(text_lines):
+        y = h - bar_height + 30 + i * 40
+        cv2.putText(frame, line, (10, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+
+def preview_camera_selector(cameras):
+    """Show live camera previews; user picks with arrow keys + Enter.
+
+    Returns selected camera index, or None if the user presses Esc.
+    """
+    current = 0
+    cap = None
+    window_name = "Select Camera"
+
+    try:
+        while True:
+            # (Re)open capture when switching cameras
+            if cap is None:
+                cap = cv2.VideoCapture(cameras[current], cv2.CAP_DSHOW)
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, PREVIEW_WIDTH)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, PREVIEW_HEIGHT)
+
+            ret, frame = False, None
+            if cap.isOpened():
+                ret, frame = cap.read()
+
+            if not ret:
+                frame = np.zeros((PREVIEW_HEIGHT, PREVIEW_WIDTH, 3), dtype=np.uint8)
+                cv2.putText(frame, "Camera not available", (50, PREVIEW_HEIGHT // 2),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2)
+
+            _draw_preview_overlay(frame, [
+                f"Camera {cameras[current]}  ({current + 1}/{len(cameras)})",
+                "Left/Right: switch | Enter: select | Esc: cancel",
+            ])
+
+            cv2.imshow(window_name, frame)
+            key = cv2.waitKeyEx(30)
+
+            if key == KEY_ENTER:
+                return cameras[current]
+            if key == KEY_ESC:
+                return None
+            if key in (KEY_LEFT, KEY_RIGHT):
+                cap.release()
+                cap = None
+                if key == KEY_RIGHT:
+                    current = (current + 1) % len(cameras)
+                else:
+                    current = (current - 1) % len(cameras)
+    finally:
+        if cap is not None:
+            cap.release()
+        cv2.destroyWindow(window_name)
+
+
+def confirm_saved_camera(saved_index, cameras):
+    """Show saved camera preview; Enter to accept, C for full selector, Esc to cancel.
+
+    Returns the camera index to use, or None (Esc), or -1 sentinel meaning
+    'go to full selector'.
+    """
+    cap = cv2.VideoCapture(saved_index, cv2.CAP_DSHOW)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, PREVIEW_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, PREVIEW_HEIGHT)
+    window_name = "Confirm Camera"
+
+    if not cap.isOpened():
+        cap.release()
+        return -1  # fall through to full selector
+
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                # Camera stopped working — fall through
+                return -1
+
+            _draw_preview_overlay(frame, [
+                f"Saved camera (index {saved_index})",
+                "Enter: use | C: choose different | Esc: cancel",
+            ])
+
+            cv2.imshow(window_name, frame)
+            key = cv2.waitKeyEx(30)
+
+            if key == KEY_ENTER:
+                return saved_index
+            if key == KEY_ESC:
+                return None
+            if key in (ord("c"), ord("C")):
+                return -1
+    finally:
+        cap.release()
+        cv2.destroyWindow(window_name)
+
+
 def select_camera():
-    """Interactive camera selection."""
+    """Interactive camera selection with preview and saved preferences."""
     print("Searching for cameras...")
     cameras = enumerate_cameras()
 
@@ -41,20 +174,28 @@ def select_camera():
 
     if len(cameras) == 1:
         print(f"Found 1 camera (index {cameras[0]}), using it.")
+        save_camera_config(cameras[0])
         return cameras[0]
 
-    print(f"Found {len(cameras)} cameras:")
-    for i, idx in enumerate(cameras):
-        print(f"  [{i}] Camera index {idx}")
+    # Multiple cameras — check for saved preference
+    print(f"Found {len(cameras)} cameras: {cameras}")
+    saved = load_camera_config()
+    result = None
 
-    while True:
-        try:
-            choice = int(input("Select camera number: "))
-            if 0 <= choice < len(cameras):
-                return cameras[choice]
-        except (ValueError, EOFError):
-            pass
-        print("Invalid selection, try again.")
+    if saved is not None and saved in cameras:
+        print(f"Saved camera preference: index {saved}")
+        result = confirm_saved_camera(saved, cameras)
+        if result == -1:
+            result = None  # user wants full selector
+
+    if result is None:
+        result = preview_camera_selector(cameras)
+
+    if result is not None:
+        save_camera_config(result)
+        print(f"Selected camera index {result}.")
+
+    return result
 
 
 def create_csv_logger(output_dir):

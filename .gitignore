@@ -1,0 +1,5 @@
+camera_config.json
+tracking_log_*.csv
+__pycache__/
+*.pyc
+*.pt
